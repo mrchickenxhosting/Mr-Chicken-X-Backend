@@ -1901,121 +1901,294 @@ exports.deleteTrip = async (companyId, tripId) => {
   };
 };
 
-/* ========= SALES (MANAGER VIEW) ========= */
-
-// exports.getTripSales = async (companyId, tripId) => {
-//   console.log('================================');
-//   console.log('getTripSales called');
-//   console.log('tripId:', tripId);
-//   console.log('companyId:', companyId);
-//   console.log('================================');
-
-//   const res = await pool.query(
-//     `
-//     SELECT
-//       s.id,
-//       s.trip_id,
-
-//       s.sale_target_type,
-
-//       s.customer_id,
-//       c.name AS customer_name,
-
-//       s.target_driver_id,
-//       u.name AS driver_name,
-
-//       CASE
-//         WHEN s.sale_target_type = 'DRIVER'
-//           THEN u.name
-//         ELSE c.name
-//       END AS buyer_name,
-
-//       s.cage_number,
-//       s.sell_type,
-//       s.bird_count,
-//       s.weight,
-//       s.rate,
-//       s.total_amount,
-
-//       s.payment_mode,
-//       COALESCE(s.cash_amount, 0) AS cash_amount,
-//       COALESCE(s.upi_amount, 0) AS upi_amount,
-
-//       s.created_at
-
-//     FROM sales s
-
-//     LEFT JOIN customers c
-//       ON c.id = s.customer_id
-
-//     LEFT JOIN users u
-//       ON u.id = s.target_driver_id
-
-//     JOIN trips t
-//       ON t.id = s.trip_id
-
-//     WHERE s.trip_id = $1
-//       AND t.company_id = $2
-
-//     ORDER BY s.cage_number, s.created_at ASC
-//     `,
-//     [tripId, companyId]
-//   );
-
-//   console.log('Sales Found:', res.rows.length);
-//   console.log(JSON.stringify(res.rows, null, 2));
-
-//   return res.rows;
-// };
 
 exports.getTripSales = async (companyId, tripId) => {
   const res = await pool.query(
     `
-    SELECT
-      s.id,
-      s.trip_id,
-      s.sale_target_type,
-      s.customer_id,
-      c.name AS customer_name,
-      s.target_driver_id,
-      u.name AS driver_name,
+      SELECT
+        s.id,
+        s.trip_id,
+        s.sale_target_type,
 
-      CASE
-        WHEN s.sale_target_type = 'DRIVER'
-          THEN u.name
-        ELSE c.name
-      END AS buyer_name,
+        s.customer_id,
+        c.name AS customer_name,
 
-      s.cage_number,
-      s.sell_type,
-      s.bird_count,
-      s.weight,
-      s.rate,
-      s.total_amount,
-      s.payment_mode,
-      COALESCE(s.cash_amount, 0) AS cash_amount,
-      COALESCE(s.upi_amount, 0) AS upi_amount,
-      s.created_at
+        s.target_driver_id,
+        u.name AS driver_name,
 
-    FROM sales s
-    LEFT JOIN customers c
-      ON c.id = s.customer_id
-    LEFT JOIN users u
-      ON u.id = s.target_driver_id
-    JOIN trips t
-      ON t.id = s.trip_id
+        CASE
+          WHEN s.sale_target_type = 'DRIVER'
+            THEN u.name
+          ELSE c.name
+        END AS buyer_name,
 
-    WHERE s.trip_id = $1
-      AND t.company_id = $2
-      AND s.sell_type <> 'PAYMENT'
+        s.cage_number,
+        s.sell_type,
+        s.bird_count,
+        s.weight,
 
-    ORDER BY s.cage_number, s.created_at ASC
+        s.rate,
+        s.total_amount,
+
+        s.original_rate,
+        s.original_total_amount,
+
+        s.verification_status,
+        s.verified_at,
+        s.verified_by,
+        verifier.name AS verified_by_name,
+
+        s.payment_mode,
+        COALESCE(s.cash_amount, 0) AS cash_amount,
+        COALESCE(s.upi_amount, 0) AS upi_amount,
+
+        s.created_at
+
+      FROM sales s
+
+      LEFT JOIN customers c
+        ON c.id = s.customer_id
+
+      LEFT JOIN users u
+        ON u.id = s.target_driver_id
+
+      LEFT JOIN users verifier
+        ON verifier.id = s.verified_by
+
+      JOIN trips t
+        ON t.id = s.trip_id
+
+      WHERE s.trip_id = $1
+        AND t.company_id = $2
+        AND UPPER(COALESCE(s.sell_type, '')) <> 'PAYMENT'
+
+      ORDER BY s.cage_number, s.created_at ASC
     `,
     [tripId, companyId]
   );
 
   return res.rows;
 };
+
+
+/* ========= VERIFY TRIP SALE ========= */
+
+exports.verifyTripSale = async (
+  companyId,
+  tripId,
+  saleId,
+  { action, rate },
+  verifiedBy
+) => {
+  const client = await pool.connect();
+  let transactionStarted = false;
+
+  try {
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const verificationAction = String(action || '').toUpperCase();
+
+    if (!['APPROVE', 'REJECT'].includes(verificationAction)) {
+      throw new Error('Action must be APPROVE or REJECT');
+    }
+
+    // 1. Lock and validate trip.
+    const tripRes = await client.query(
+      `
+        SELECT id, status
+        FROM trips
+        WHERE id = $1
+          AND company_id = $2
+        FOR UPDATE
+      `,
+      [tripId, companyId]
+    );
+
+    if (!tripRes.rows.length) {
+      throw new Error('Trip not found');
+    }
+
+    const trip = tripRes.rows[0];
+
+    if (trip.status !== 'LIFTED') {
+      throw new Error('Only lifted trips can have sales verified');
+    }
+
+    // 2. Lock the sale.
+    const saleRes = await client.query(
+      `
+        SELECT
+          id,
+          trip_id,
+          customer_id,
+          sell_type,
+          weight,
+          rate,
+          total_amount,
+          original_rate,
+          original_total_amount,
+          verification_status
+        FROM sales
+        WHERE id = $1
+          AND trip_id = $2
+          AND UPPER(COALESCE(sell_type, '')) <> 'PAYMENT'
+        FOR UPDATE
+      `,
+      [saleId, tripId]
+    );
+
+    if (!saleRes.rows.length) {
+      throw new Error('Sale not found');
+    }
+
+    const sale = saleRes.rows[0];
+
+    if (sale.verification_status !== 'PENDING') {
+      throw new Error(
+        `Sale has already been ${String(
+          sale.verification_status || 'processed'
+        ).toLowerCase()}`
+      );
+    }
+
+    // 3. REJECT: preserve original sale values and customer balance.
+    if (verificationAction === 'REJECT') {
+      const rejectedRes = await client.query(
+        `
+          UPDATE sales
+          SET
+            verification_status = 'REJECTED',
+            verified_at = NOW(),
+            verified_by = $1
+          WHERE id = $2
+          RETURNING *
+        `,
+        [verifiedBy, saleId]
+      );
+
+      await client.query('COMMIT');
+      transactionStarted = false;
+
+      return {
+        message: 'Sale rejected successfully',
+        action: 'REJECTED',
+        sale: rejectedRes.rows[0],
+        outstanding_adjustment: 0,
+      };
+    }
+
+    // 4. APPROVE: validate revised rate.
+    const revisedRate = Number(rate);
+
+    if (!Number.isFinite(revisedRate) || revisedRate <= 0) {
+      throw new Error('A valid rate greater than zero is required');
+    }
+
+    // Calculate amount and difference using PostgreSQL numeric arithmetic.
+    const calculationRes = await client.query(
+      `
+        SELECT
+          ROUND($1::numeric, 2) AS revised_rate,
+          ROUND($2::numeric * $1::numeric, 2) AS revised_total,
+          ROUND(
+            ($2::numeric * $1::numeric) - $3::numeric,
+            2
+          ) AS amount_difference
+      `,
+      [revisedRate, sale.weight, sale.total_amount]
+    );
+
+    const calculation = calculationRes.rows[0];
+
+    const revisedTotal = calculation.revised_total;
+    const amountDifference = calculation.amount_difference;
+
+    // 5. Update customer outstanding only for customer sales.
+    let updatedOutstanding = null;
+
+    if (sale.customer_id !== null) {
+      const customerRes = await client.query(
+        `
+          SELECT id, outstanding
+          FROM customers
+          WHERE id = $1
+            AND company_id = $2
+          FOR UPDATE
+        `,
+        [sale.customer_id, companyId]
+      );
+
+      if (!customerRes.rows.length) {
+        throw new Error('Customer not found for this company');
+      }
+
+      const balanceRes = await client.query(
+        `
+          UPDATE customers
+          SET outstanding = ROUND(
+            COALESCE(outstanding, 0)::numeric + $1::numeric,
+            2
+          )
+          WHERE id = $2
+            AND company_id = $3
+          RETURNING outstanding
+        `,
+        [amountDifference, sale.customer_id, companyId]
+      );
+
+      updatedOutstanding = balanceRes.rows[0].outstanding;
+    }
+
+    // 6. Approve sale with revised rate and amount.
+    const approvedRes = await client.query(
+      `
+        UPDATE sales
+        SET
+          rate = $1,
+          total_amount = $2,
+          verification_status = 'APPROVED',
+          verified_at = NOW(),
+          verified_by = $3
+        WHERE id = $4
+        RETURNING *
+      `,
+      [
+        calculation.revised_rate,
+        revisedTotal,
+        verifiedBy,
+        saleId,
+      ]
+    );
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return {
+      message: 'Sale approved successfully',
+      action: 'APPROVED',
+      sale: approvedRes.rows[0],
+      original_total_amount: sale.total_amount,
+      revised_total_amount: revisedTotal,
+      outstanding_adjustment: amountDifference,
+      outstanding: updatedOutstanding,
+    };
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Verification rollback failed:', rollbackError);
+      }
+    }
+
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
+/* ========= DAY CLOSE ========= */
 
 /* ========= DAY CLOSE ========= */
 
@@ -2029,66 +2202,117 @@ exports.closeDay = async (
     purchase_rate_per_kg = 0,
   }
 ) => {
-  // 1️⃣ Check trip exists
-  const tripRes = await pool.query(
-    `
-    SELECT status
-    FROM trips
-    WHERE id = $1
-      AND company_id = $2
-  `,
-    [tripId, companyId]
-  );
+  const client = await pool.connect();
+  let transactionStarted = false;
 
-  if (!tripRes.rows.length) {
-    throw new Error('Trip not found');
+  try {
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    // 1. Lock trip and validate status.
+    const tripRes = await client.query(
+      `
+        SELECT id, status
+        FROM trips
+        WHERE id = $1
+          AND company_id = $2
+        FOR UPDATE
+      `,
+      [tripId, companyId]
+    );
+
+    if (!tripRes.rows.length) {
+      throw new Error('Trip not found');
+    }
+
+    const trip = tripRes.rows[0];
+
+    if (trip.status === 'CLOSED') {
+      throw new Error('Trip already closed');
+    }
+
+    if (trip.status !== 'LIFTED') {
+      throw new Error('Trip is not ready to close');
+    }
+
+    // 2. Check for pending actual sales.
+    const pendingRes = await client.query(
+      `
+        SELECT COUNT(*) AS pending_count
+        FROM sales
+        WHERE trip_id = $1
+          AND UPPER(COALESCE(sell_type, '')) <> 'PAYMENT'
+          AND verification_status = 'PENDING'
+      `,
+      [tripId]
+    );
+
+    const pendingCount = Number(
+      pendingRes.rows[0].pending_count
+    );
+
+    if (pendingCount > 0) {
+      throw new Error(
+        `Cannot close day. ${pendingCount} sale(s) are still pending verification.`
+      );
+    }
+
+    // 3. Save expenses.
+    await client.query(
+      `
+        INSERT INTO expenses (
+          trip_id,
+          diesel_expense,
+          other_expense,
+          driver_expense,
+          purchase_rate_per_kg,
+          created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, NOW())
+      `,
+      [
+        tripId,
+        diesel_expense,
+        other_expense,
+        driver_expense,
+        purchase_rate_per_kg,
+      ]
+    );
+
+    // 4. Close trip.
+    await client.query(
+      `
+        UPDATE trips
+        SET
+          status = 'CLOSED',
+          closed_at = NOW()
+        WHERE id = $1
+          AND company_id = $2
+      `,
+      [tripId, companyId]
+    );
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return {
+      message: 'Day closed successfully',
+    };
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Day close rollback failed:', rollbackError);
+      }
+    }
+
+    throw error;
+  } finally {
+    client.release();
   }
-
-  const tripStatus = tripRes.rows[0].status;
-
-  if (tripStatus === 'CLOSED') {
-    throw new Error('Trip already closed');
-  }
-
-  if (tripStatus !== 'LIFTED') {
-    throw new Error('Trip is not ready to close');
-  }
-
-  // 2️⃣ Save expenses (trip-based)
-  await pool.query(
-    `
-    INSERT INTO expenses (
-      trip_id,
-      diesel_expense,
-      other_expense,
-      driver_expense,
-      purchase_rate_per_kg,
-      created_at
-    )
-    VALUES ($1, $2, $3, $4, $5, NOW())
-  `,
-    [
-      tripId,
-      diesel_expense,
-      other_expense,
-      driver_expense,
-      purchase_rate_per_kg,
-    ]
-  );
-
-  // 3️⃣ Close trip
-  await pool.query(
-    `
-    UPDATE trips
-    SET status = 'CLOSED',
-        closed_at = NOW()
-    WHERE id = $1
-  `,
-    [tripId]
-  );
-
-  return { message: 'Day closed successfully' };
 };
+
 exports.getTripExpenses = async (companyId, tripId) => {
 
   const result = await pool.query(

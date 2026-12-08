@@ -90,9 +90,23 @@ router.get('/trips', authMiddleware, traderController.getTrips);      // list tr
 router.patch('/trips/:id',authMiddleware,traderController.updateTrip);
 router.delete('/trips/:id',authMiddleware,traderController.deleteTrip);
 
+
 /* ================= SALES (MANAGER VIEW) ================= */
+
 // View all sales for a trip (for verification)
-router.get('/trips/:tripId/sales', authMiddleware, traderController.getTripSales);
+router.get(
+  '/trips/:tripId/sales',
+  authMiddleware,
+  traderController.getTripSales
+);
+
+// Approve or reject an individual sale
+router.post(
+  '/trips/:tripId/sales/:saleId/verify',
+  authMiddleware,
+  traderController.verifyTripSale
+);
+
 
 /* ================= DAY CLOSE ================= */
 // Manager verifies cash & closes the day

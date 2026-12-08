@@ -543,6 +543,28 @@ exports.getTripSales = async (req, res) => {
   }
 };
 
+
+exports.verifyTripSale = async (req, res) => {
+  try {
+    const result = await traderService.verifyTripSale(
+      req.user.companyId,
+      req.params.tripId,
+      req.params.saleId,
+      req.body,
+      req.user.userId
+    );
+
+    return res.json(result);
+  } catch (error) {
+    console.error('Verify Trip Sale Error:', error);
+
+    return res.status(error.statusCode || 400).json({
+      message: error.message || 'Failed to verify sale',
+    });
+  }
+};
+
+
 /* ========= DAY CLOSE ========= */
 
 exports.closeDay = async (req, res) => {
