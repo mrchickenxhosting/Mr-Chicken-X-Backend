@@ -10,11 +10,11 @@ exports.getAssignedTrips = async (user) => {
       t.id,
       t.company_id,
 
-        t.source_type,
-  t.source_driver_id,
-
-  sourceDriver.name AS source_driver_name,
-  sourceDriver.mobile AS source_driver_mobile,
+      -- Source Info
+      t.source_type,
+      t.source_driver_id,
+      sourceDriver.name AS source_driver_name,
+      sourceDriver.mobile AS source_driver_mobile,
 
       -- Farm Info
       t.farm_id,
@@ -29,6 +29,9 @@ exports.getAssignedTrips = async (user) => {
 
       -- Driver Info
       t.driver_id,
+      driverUser.car_id,
+      assignedCar.car_number,
+      assignedCar.max_capacity_cages,
 
       -- Lifter Info
       t.lifter_id,
@@ -47,16 +50,28 @@ exports.getAssignedTrips = async (user) => {
 
     FROM trips t
 
-LEFT JOIN farms fa
-  ON fa.id = t.farm_id
+    LEFT JOIN farms fa
+      ON fa.id = t.farm_id
 
-LEFT JOIN farmers f
-  ON f.id = fa.farmer_id
+    LEFT JOIN farmers f
+      ON f.id = fa.farmer_id
 
-LEFT JOIN users sourceDriver
-  ON sourceDriver.id = t.source_driver_id
-    JOIN companies c ON c.id = t.company_id
-    JOIN users u ON u.id = c.owner_user_id
+    LEFT JOIN users sourceDriver
+      ON sourceDriver.id = t.source_driver_id
+
+    LEFT JOIN users driverUser
+      ON driverUser.id = t.driver_id
+      AND driverUser.company_id = t.company_id
+
+    LEFT JOIN car_master assignedCar
+      ON assignedCar.id = driverUser.car_id
+      AND assignedCar.company_id = t.company_id
+
+    JOIN companies c
+      ON c.id = t.company_id
+
+    JOIN users u
+      ON u.id = c.owner_user_id
 
     WHERE (t.driver_id = $1 OR t.lifter_id = $1)
       AND t.company_id = $2
@@ -69,7 +84,6 @@ LEFT JOIN users sourceDriver
 
   return res.rows;
 };
-
 
 /* ======================
    2️⃣ LIFT TRIP

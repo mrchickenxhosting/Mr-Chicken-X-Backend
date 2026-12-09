@@ -133,6 +133,72 @@ const validateSalary = (monthly_salary) => {
   return salary;
 };
 
+const validateDriverCar = async (companyId, carId) => {
+  if (carId === null || carId === undefined || carId === '') {
+    return null;
+  }
+
+  const result = await pool.query(
+    `
+    SELECT id
+    FROM car_master
+    WHERE id = $1
+      AND company_id = $2
+      AND is_active = TRUE
+    `,
+    [carId, companyId]
+  );
+
+  if (!result.rows.length) {
+    throw new Error('Selected car not found or inactive');
+  }
+
+  return result.rows[0].id;
+};
+
+
+const validateDeliveryDriverCar = async (companyId, driverId) => {
+  const result = await pool.query(
+    `
+    SELECT
+      u.id AS driver_id,
+      u.car_id,
+      c.id AS assigned_car_id,
+      c.is_active,
+      c.max_capacity_cages
+    FROM users u
+    LEFT JOIN car_master c
+      ON c.id = u.car_id
+     AND c.company_id = u.company_id
+    WHERE u.id = $1
+      AND u.company_id = $2
+      AND u.role::text = 'DRIVER'
+    `,
+    [driverId, companyId]
+  );
+
+  if (!result.rows.length) {
+    throw new Error('Delivery driver not found for this company');
+  }
+
+  const driver = result.rows[0];
+
+  if (
+    !driver.car_id ||
+    !driver.assigned_car_id ||
+    driver.is_active !== true ||
+    Number(driver.max_capacity_cages) <= 0
+  ) {
+    throw new Error(
+      'This driver does not have an active vehicle assigned. Please assign an active car with valid cage capacity before creating this trip.'
+    );
+  }
+
+  return driver;
+};
+
+
+
 /* ========= CREATE USER ========= */
 exports.createUser = async (
   companyId,
@@ -160,6 +226,15 @@ exports.createUser = async (
 
   const masterFields = normalizeUserFields(data, role);
 
+  if (role !== 'DRIVER' && data.car_id != null && data.car_id !== '') {
+  throw new Error('Car assignment is allowed only for drivers');
+}
+
+const carId =
+  role === 'DRIVER'
+    ? await validateDriverCar(companyId, data.car_id)
+    : null;
+
   const exists = await pool.query(
     'SELECT id FROM users WHERE mobile = $1',
     [mobile]
@@ -171,54 +246,57 @@ exports.createUser = async (
 
   const hash = await bcrypt.hash(password, 10);
 
-  const res = await pool.query(
-    `
-    INSERT INTO users (
-      company_id,
-      name,
-      mobile,
-      password,
-      role,
-      monthly_salary,
-      aadhaar_number,
-      pan_number,
-      driving_license_number,
-      bank_account_number,
-      ifsc_code,
-      bank_holder_name
-    )
-    VALUES (
-      $1, $2, $3, $4, $5, $6,
-      $7, $8, $9, $10, $11, $12
-    )
-    RETURNING
-      id,
-      name,
-      mobile,
-      role,
-      monthly_salary,
-      aadhaar_number,
-      pan_number,
-      driving_license_number,
-      bank_account_number,
-      ifsc_code,
-      bank_holder_name
-    `,
-    [
-      companyId,
-      name.trim(),
-      mobile,
-      hash,
-      role,
-      salary,
-      masterFields.aadhaar_number ?? null,
-      masterFields.pan_number ?? null,
-      masterFields.driving_license_number ?? null,
-      masterFields.bank_account_number ?? null,
-      masterFields.ifsc_code ?? null,
-      masterFields.bank_holder_name ?? null,
-    ]
-  );
+const res = await pool.query(
+  `
+  INSERT INTO users (
+    company_id,
+    name,
+    mobile,
+    password,
+    role,
+    monthly_salary,
+    aadhaar_number,
+    pan_number,
+    driving_license_number,
+    bank_account_number,
+    ifsc_code,
+    bank_holder_name,
+    car_id
+  )
+  VALUES (
+    $1, $2, $3, $4, $5, $6,
+    $7, $8, $9, $10, $11, $12, $13
+  )
+  RETURNING
+    id,
+    name,
+    mobile,
+    role,
+    monthly_salary,
+    aadhaar_number,
+    pan_number,
+    driving_license_number,
+    bank_account_number,
+    ifsc_code,
+    bank_holder_name,
+    car_id
+  `,
+  [
+    companyId,
+    name.trim(),
+    mobile,
+    hash,
+    role,
+    salary,
+    masterFields.aadhaar_number ?? null,
+    masterFields.pan_number ?? null,
+    masterFields.driving_license_number ?? null,
+    masterFields.bank_account_number ?? null,
+    masterFields.ifsc_code ?? null,
+    masterFields.bank_holder_name ?? null,
+    carId,
+  ]
+);
 
   return {
     message: `${role} created`,
@@ -235,22 +313,29 @@ exports.getUsers = async (companyId, role) => {
   const res = await pool.query(
     `
     SELECT
-      id,
-      name,
-      mobile,
-      status,
-      created_at,
-      monthly_salary,
-      aadhaar_number,
-      pan_number,
-      driving_license_number,
-      bank_account_number,
-      ifsc_code,
-      bank_holder_name
-    FROM users
-    WHERE company_id = $1
-      AND role = $2
-    ORDER BY created_at DESC
+      u.id,
+      u.name,
+      u.mobile,
+      u.status,
+      u.created_at,
+      u.monthly_salary,
+      u.aadhaar_number,
+      u.pan_number,
+      u.driving_license_number,
+      u.bank_account_number,
+      u.ifsc_code,
+      u.bank_holder_name,
+      u.car_id,
+      c.car_number,
+      c.model_name AS car_model_name,
+      c.max_capacity_cages
+    FROM users u
+    LEFT JOIN car_master c
+      ON c.id = u.car_id
+      AND c.company_id = u.company_id
+    WHERE u.company_id = $1
+      AND u.role = $2
+    ORDER BY u.created_at DESC
     `,
     [companyId, role]
   );
@@ -259,6 +344,7 @@ exports.getUsers = async (companyId, role) => {
 };
 
 /* ========= UPDATE USER ========= */
+
 exports.updateUser = async (companyId, userId, data, role) => {
   if (!USER_ROLE_FIELDS[role]) {
     throw new Error('Invalid user role');
@@ -274,15 +360,19 @@ exports.updateUser = async (companyId, userId, data, role) => {
   const hasMobile = mobile !== undefined;
   const hasSalary = monthly_salary !== undefined;
 
-  const masterFields = normalizeUserFields(data, role);
+  // Detect whether car_id was included in the request.
+  // null or empty string means unassign the car.
+  const hasCarId = Object.prototype.hasOwnProperty.call(data, 'car_id');
 
+  const masterFields = normalizeUserFields(data, role);
   const hasMasterFields = Object.keys(masterFields).length > 0;
 
   if (
     !hasName &&
     !hasMobile &&
     !hasSalary &&
-    !hasMasterFields
+    !hasMasterFields &&
+    !hasCarId
   ) {
     throw new Error('Nothing to update');
   }
@@ -298,6 +388,20 @@ exports.updateUser = async (companyId, userId, data, role) => {
   if (hasSalary && !SALARY_ROLES.includes(role)) {
     throw new Error(`Salary updates are not allowed for ${role}`);
   }
+
+  // Car assignment is allowed only for drivers.
+  if (
+    hasCarId &&
+    role !== 'DRIVER' &&
+    data.car_id != null &&
+    data.car_id !== ''
+  ) {
+    throw new Error('Car assignment is allowed only for drivers');
+  }
+
+  const carId = hasCarId && role === 'DRIVER'
+    ? await validateDriverCar(companyId, data.car_id)
+    : undefined;
 
   const salary = hasSalary
     ? validateSalary(monthly_salary)
@@ -340,6 +444,10 @@ exports.updateUser = async (companyId, userId, data, role) => {
     addField('monthly_salary', salary);
   }
 
+  if (hasCarId && role === 'DRIVER') {
+    addField('car_id', carId);
+  }
+
   // Only fixed, role-approved database columns are updated.
   for (const field of USER_ROLE_FIELDS[role]) {
     if (masterFields[field] !== undefined) {
@@ -367,7 +475,8 @@ exports.updateUser = async (companyId, userId, data, role) => {
       driving_license_number,
       bank_account_number,
       ifsc_code,
-      bank_holder_name
+      bank_holder_name,
+      car_id
     `,
     values
   );
@@ -1255,6 +1364,7 @@ exports.getAllCustomersOutstanding = async (companyId) => {
 
 /* ========= CREATE TRIP ========= */
 
+
 exports.createTrip = async (companyId, data) => {
   const {
     source_type = 'farmer',
@@ -1315,6 +1425,7 @@ exports.createTrip = async (companyId, data) => {
     farmLocation !== '' &&
     farmNumber !== '';
 
+  // Validate delivery driver ID.
   if (sourceType !== 'broker' || isBrokerStageTwo) {
     if (!Number.isInteger(driverId) || driverId <= 0) {
       throw new Error('Valid delivery partner is required');
@@ -1326,6 +1437,7 @@ exports.createTrip = async (companyId, data) => {
     throw new Error('Invalid delivery partner ID');
   }
 
+  // Validate lifter ID if provided.
   if (
     lifter_id !== undefined &&
     lifter_id !== null &&
@@ -1335,6 +1447,7 @@ exports.createTrip = async (companyId, data) => {
     throw new Error('Invalid lifter ID');
   }
 
+  // Farmer source validation.
   if (sourceType === 'farmer') {
     if (!Number.isInteger(farmId) || farmId <= 0) {
       throw new Error('Valid farm is required for farmer trips');
@@ -1344,6 +1457,7 @@ exports.createTrip = async (companyId, data) => {
     brokerId = null;
   }
 
+  // Driver source validation.
   if (sourceType === 'driver') {
     if (!Number.isInteger(sourceDriverId) || sourceDriverId <= 0) {
       throw new Error('Valid source driver is required');
@@ -1353,6 +1467,7 @@ exports.createTrip = async (companyId, data) => {
     brokerId = null;
   }
 
+  // Broker source validation.
   if (sourceType === 'broker') {
     if (!Number.isInteger(brokerId) || brokerId <= 0) {
       throw new Error('Please select a broker');
@@ -1399,6 +1514,15 @@ exports.createTrip = async (companyId, data) => {
     }
   }
 
+  // Validate the delivery driver's assigned vehicle.
+  // Broker Stage 1 is allowed without a delivery driver.
+  // For driver-source trips, validate driverId only,
+  // NOT sourceDriverId.
+  if (sourceType !== 'broker' || isBrokerStageTwo) {
+    await validateDeliveryDriverCar(companyId, driverId);
+  }
+
+  // Validate total birds.
   if (
     total_birds === undefined ||
     total_birds === null ||
@@ -1593,6 +1717,7 @@ exports.getTrips = async (companyId) => {
 
 /* ========= UPDATE TRIP ========= */
 
+
 exports.updateTrip = async (companyId, tripId, data) => {
   const has = (key) =>
     Object.prototype.hasOwnProperty.call(data, key);
@@ -1765,6 +1890,33 @@ exports.updateTrip = async (companyId, tripId, data) => {
     }
   }
 
+  // Validate delivery driver's vehicle when:
+  // 1. A delivery driver is assigned or changed.
+  // 2. The trip source is changed.
+  // 3. Broker Stage 2 is being completed.
+  //
+  // Broker Stage 1 remains allowed without vehicle validation.
+  // source_driver_id is never validated for vehicle assignment.
+
+  const isCompletingBrokerStageTwo =
+    sourceType === 'broker' &&
+    isBrokerStageTwo &&
+    String(existing.supervisor_number ?? '').trim() === '';
+
+  const shouldValidateDeliveryDriver =
+    sourceType !== 'broker'
+      ? has('driver_id') || sourceChanged
+      : sourceChanged ||
+        isCompletingBrokerStageTwo ||
+        (isBrokerStageTwo && has('driver_id'));
+
+  if (
+    shouldValidateDeliveryDriver &&
+    (sourceType !== 'broker' || isBrokerStageTwo)
+  ) {
+    await validateDeliveryDriverCar(companyId, driverId);
+  }
+
   const totalBirds = has('total_birds')
     ? Number(data.total_birds)
     : Number(existing.total_birds);
@@ -1877,6 +2029,7 @@ exports.updateTrip = async (companyId, tripId, data) => {
     trip: result.rows[0],
   };
 };
+
 
 
 
