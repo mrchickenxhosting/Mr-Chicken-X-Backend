@@ -3600,6 +3600,7 @@ exports.updateBrokerTrip = async (companyId, userId, tripId, data) => {
 
 
 
+
 exports.getTripDC = async (user, tripId) => {
   const companyId = user?.company_id ?? user?.companyId;
 
@@ -3619,16 +3620,13 @@ exports.getTripDC = async (user, tripId) => {
       t.trip_date,
       t.trip_time,
 
-      -- Trader details
       c.company_name AS trader_name,
       trader.mobile AS trader_number,
 
-      -- Farmer and farm details
       f.name AS farmer_name,
       f.mobile AS farmer_number,
       COALESCE(t.farm_location, fa.location) AS farm_location,
 
-      -- Driver details
       driver.name AS driver_name,
       driver.mobile AS driver_number
 
@@ -3673,8 +3671,7 @@ exports.getTripDC = async (user, tripId) => {
     throw error;
   }
 
-  // 2. Fetch the purchase rate for the trip from expenses.
-  // This is a single rate for the entire trip, not a cage-level rate.
+  // 2. Fetch trip-level purchase rate
   const expenseRes = await pool.query(
     `
     SELECT purchase_rate_per_kg
@@ -3690,8 +3687,7 @@ exports.getTripDC = async (user, tripId) => {
     expenseRes.rows[0]?.purchase_rate_per_kg ?? 0
   );
 
-  // 3. Calculate original cage quantities:
-  // remaining stock + quantities already sold
+  // 3. Fetch cage totals and weak bird / mortality details
   const result = await pool.query(
     `
     WITH remaining_stock AS (
@@ -3706,6 +3702,7 @@ exports.getTripDC = async (user, tripId) => {
       WHERE tc.trip_id = $1
       GROUP BY tc.id, tc.cage_number
     ),
+
     sold_stock AS (
       SELECT
         s.cage_number,
@@ -3715,30 +3712,79 @@ exports.getTripDC = async (user, tripId) => {
       WHERE s.trip_id = $1
         AND UPPER(COALESCE(s.sell_type, '')) <> 'PAYMENT'
       GROUP BY s.cage_number
+    ),
+
+    removal_summary AS (
+      SELECT
+        r.trip_cage_id,
+
+        COALESCE(SUM(r.bird_count), 0)::int
+          AS replacement_count,
+
+        COALESCE(
+          SUM(r.bird_count) FILTER (
+            WHERE UPPER(r.reason) = 'WEAK'
+          ),
+          0
+        )::int AS weak_birds_removed,
+
+        COALESCE(
+          SUM(r.bird_count) FILTER (
+            WHERE UPPER(r.reason) = 'MORTALITY'
+          ),
+          0
+        )::int AS mortality_birds_removed
+
+      FROM trip_cage_weak_bird_removals r
+      WHERE r.trip_id = $1
+      GROUP BY r.trip_cage_id
     )
+
     SELECT
-      r.cage_number,
+      rs.cage_number,
+
       (
-        r.remaining_birds + COALESCE(s.sold_birds, 0)
+        rs.remaining_birds + COALESCE(ss.sold_birds, 0)
       )::int AS total_birds,
+
       (
-        r.remaining_weight + COALESCE(s.sold_weight, 0)
-      )::numeric AS total_weight
-    FROM remaining_stock r
-    LEFT JOIN sold_stock s
-      ON s.cage_number::text = r.cage_number::text
-    ORDER BY r.cage_number ASC
+        rs.remaining_weight + COALESCE(ss.sold_weight, 0)
+      )::numeric AS total_weight,
+
+      COALESCE(rm.replacement_count, 0)::int
+        AS replacement_count,
+
+      COALESCE(rm.weak_birds_removed, 0)::int
+        AS weak_birds_removed,
+
+      COALESCE(rm.mortality_birds_removed, 0)::int
+        AS mortality_birds_removed
+
+    FROM remaining_stock rs
+
+    LEFT JOIN sold_stock ss
+      ON ss.cage_number::text = rs.cage_number::text
+
+    LEFT JOIN removal_summary rm
+      ON rm.trip_cage_id = rs.trip_cage_id
+
+    ORDER BY rs.cage_number ASC
     `,
     [tripId]
   );
 
+  // 4. Format cage data
   const cages = result.rows.map((row) => ({
     cage_number: row.cage_number,
     total_birds: Number(row.total_birds || 0),
     total_weight: Number(row.total_weight || 0),
+
+    replacement_count: Number(row.replacement_count || 0),
+    weak_birds_removed: Number(row.weak_birds_removed || 0),
+    mortality_birds_removed: Number(row.mortality_birds_removed || 0),
   }));
 
-  // 4. Calculate trip totals.
+  // 5. Calculate trip totals
   const totalCages = cages.length;
 
   const totalBirds = cages.reduce(
@@ -3753,12 +3799,27 @@ exports.getTripDC = async (user, tripId) => {
     ).toFixed(2)
   );
 
-  // One purchase rate for the entire trip.
+  const cageXCount = cages.reduce(
+    (sum, cage) => sum + cage.replacement_count,
+    0
+  );
+
+  const totalWeakBirdsRemoved = cages.reduce(
+    (sum, cage) => sum + cage.weak_birds_removed,
+    0
+  );
+
+  const totalMortalityBirdsRemoved = cages.reduce(
+    (sum, cage) => sum + cage.mortality_birds_removed,
+    0
+  );
+
+  // 6. Calculate purchase cost
   const totalPurchaseCost = Number(
     (totalWeight * purchaseRatePerKg).toFixed(2)
   );
 
-  // 5. Return trip, party, cage, and purchase details.
+  // 7. Return DC data
   return {
     trip_id: Number(trip.id),
     company_id: Number(trip.company_id),
@@ -3781,12 +3842,16 @@ exports.getTripDC = async (user, tripId) => {
     total_birds: totalBirds,
     total_weight: totalWeight,
 
-    // Purchase amounts are trip-level values, not per-cage values.
+    cage_x_count: cageXCount,
+    total_weak_birds_removed: totalWeakBirdsRemoved,
+    total_mortality_birds_removed: totalMortalityBirdsRemoved,
+
     purchase_rate_per_kg: purchaseRatePerKg,
     total_purchase_cost: totalPurchaseCost,
 
     cages,
   };
 };
+
 
 module.exports = exports;

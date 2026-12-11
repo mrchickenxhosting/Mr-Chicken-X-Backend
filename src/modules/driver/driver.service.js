@@ -88,17 +88,26 @@ exports.getAssignedTrips = async (user) => {
 /* ======================
    2️⃣ LIFT TRIP
 ====================== */
+
 exports.addCageEntry = async (user, tripId, cageNumber, data) => {
   const { color = 'DEFAULT', bird_count, weight } = data;
 
-  if (!bird_count || !weight) {
-    throw new Error('Bird count and weight required');
+  const birds = Number(bird_count);
+  const cageWeight = Number(weight);
+  const selectedColor = String(color).toUpperCase();
+
+  if (
+    !Number.isInteger(birds) ||
+    birds <= 0 ||
+    !Number.isFinite(cageWeight) ||
+    cageWeight <= 0
+  ) {
+    throw new Error('Valid bird count and weight are required');
   }
 
-  // 1️⃣ Validate trip
   const tripRes = await pool.query(
-    `SELECT * FROM trips WHERE id = $1`,
-    [tripId]
+    `SELECT * FROM trips WHERE id = $1 AND company_id = $2`,
+    [tripId, user.companyId]
   );
 
   if (!tripRes.rows.length) {
@@ -107,20 +116,17 @@ exports.addCageEntry = async (user, tripId, cageNumber, data) => {
 
   const trip = tripRes.rows[0];
 
-  // 2️⃣ Authorization (Driver OR Lifter)
   if (
-    trip.driver_id !== user.userId &&
-    trip.lifter_id !== user.userId
+    Number(trip.driver_id) !== Number(user.userId) &&
+    Number(trip.lifter_id) !== Number(user.userId)
   ) {
     throw new Error('Not authorized for this trip');
   }
 
-  // ❌ Only CLOSED trips are locked
-  if (trip.status === 'CLOSED') {
-    throw new Error('Trip already closed');
+  if (trip.status === 'CLOSED' || trip.status === 'LIFTED') {
+    throw new Error('Trip cannot be edited');
   }
 
-  // 3️⃣ Ensure trip_cage exists
   const cageRes = await pool.query(
     `
     INSERT INTO trip_cages (trip_id, cage_number)
@@ -134,7 +140,23 @@ exports.addCageEntry = async (user, tripId, cageNumber, data) => {
 
   const tripCageId = cageRes.rows[0].id;
 
-  // 4️⃣ Insert / Update cage entry
+  // Do not overwrite a color after weak-bird removal.
+  const removalRes = await pool.query(
+    `
+    SELECT COUNT(*)::INTEGER AS count
+    FROM trip_cage_weak_bird_removals
+    WHERE trip_cage_id = $1
+      AND color = $2
+    `,
+    [tripCageId, selectedColor]
+  );
+
+  if (Number(removalRes.rows[0].count) > 0) {
+    throw new Error(
+      'Weak birds have already been recorded for this color. Reset the cage before editing it.'
+    );
+  }
+
   await pool.query(
     `
     INSERT INTO trip_cage_entries
@@ -145,20 +167,14 @@ exports.addCageEntry = async (user, tripId, cageNumber, data) => {
       bird_count = EXCLUDED.bird_count,
       weight = EXCLUDED.weight
     `,
-    [
-      tripCageId,
-      color,
-      Number(bird_count),
-      Number(weight),
-    ]
+    [tripCageId, selectedColor, birds, cageWeight]
   );
 
-  // 5️⃣ 🔥 ALWAYS RECALCULATE TOTALS
   const totalsRes = await pool.query(
     `
     SELECT
-      SUM(e.bird_count) AS total_birds,
-      SUM(e.weight) AS total_weight
+      COALESCE(SUM(e.bird_count), 0) AS total_birds,
+      COALESCE(SUM(e.weight), 0) AS total_weight
     FROM trip_cages c
     JOIN trip_cage_entries e ON e.trip_cage_id = c.id
     WHERE c.trip_id = $1
@@ -166,27 +182,22 @@ exports.addCageEntry = async (user, tripId, cageNumber, data) => {
     [tripId]
   );
 
-  const totalBirds = Number(totalsRes.rows[0].total_birds || 0);
-  const totalWeight = Number(totalsRes.rows[0].total_weight || 0);
+  const totalBirds = Number(totalsRes.rows[0].total_birds);
+  const totalWeight = Number(totalsRes.rows[0].total_weight);
 
   await pool.query(
     `
     UPDATE trips
-    SET
-      total_birds = $1,
-      total_weight = $2
+    SET total_birds = $1,
+        total_weight = $2,
+        status = CASE
+          WHEN status = 'CREATED' THEN 'IN_PROGRESS'
+          ELSE status
+        END
     WHERE id = $3
     `,
     [totalBirds, totalWeight, tripId]
   );
-
-  // 6️⃣ Move to IN_PROGRESS if first entry
-  if (trip.status === 'CREATED') {
-    await pool.query(
-      `UPDATE trips SET status = 'IN_PROGRESS' WHERE id = $1`,
-      [tripId]
-    );
-  }
 
   return {
     message: 'Cage entry saved',
@@ -196,73 +207,414 @@ exports.addCageEntry = async (user, tripId, cageNumber, data) => {
 };
 
 
-exports.resetCage = async (user, tripId, cageNumber) => {
-  const cageRes = await pool.query(
-    `
-    SELECT tc.id
-    FROM trip_cages tc
-    JOIN trips t ON t.id = tc.trip_id
-    WHERE tc.trip_id=$1
-      AND tc.cage_number=$2
-AND (t.driver_id=$3 OR t.lifter_id=$3)
-    `,
-    [tripId, cageNumber, user.userId]
-  );
 
-  if (!cageRes.rows.length)
-    throw new Error('Cage not found');
+exports.removeWeakBirds = async (user, tripId, cageNumber, data) => {
+  const client = await pool.connect();
 
-  const tripCageId = cageRes.rows[0].id;
+  try {
+    await client.query('BEGIN');
 
-  await pool.query(
-    `DELETE FROM trip_cage_entries WHERE trip_cage_id=$1`,
-    [tripCageId]
-  );
+    const color = String(data.color || '').toUpperCase();
+    const birdCount = Number(data.bird_count);
+    const reason = String(data.reason || 'WEAK').toUpperCase();
 
-  return { message: 'Cage reset successfully' };
+    const allowedColors = ['DEFAULT', 'RED', 'BLUE', 'BLACK'];
+
+    if (!allowedColors.includes(color)) {
+      throw new Error('Please select a valid cage color');
+    }
+
+    if (!Number.isInteger(birdCount) || birdCount <= 0) {
+      throw new Error('Enter a valid number of birds');
+    }
+
+    if (!['WEAK', 'MORTALITY'].includes(reason)) {
+      throw new Error('Invalid removal reason');
+    }
+
+    // 1. Lock and validate trip.
+    const tripRes = await client.query(
+      `
+      SELECT *
+      FROM trips
+      WHERE id = $1
+        AND company_id = $2
+        AND (driver_id = $3 OR lifter_id = $3)
+      FOR UPDATE
+      `,
+      [tripId, user.companyId, user.userId]
+    );
+
+    if (!tripRes.rows.length) {
+      throw new Error('Trip not found or not authorized');
+    }
+
+    const trip = tripRes.rows[0];
+
+    if (trip.status !== 'IN_PROGRESS') {
+      throw new Error(
+        'Weak birds can only be recorded before completing lifting'
+      );
+    }
+
+    // 2. Find and lock cage.
+    const cageRes = await client.query(
+      `
+      SELECT id
+      FROM trip_cages
+      WHERE trip_id = $1
+        AND cage_number = $2
+      FOR UPDATE
+      `,
+      [tripId, cageNumber]
+    );
+
+    if (!cageRes.rows.length) {
+      throw new Error('Cage not found');
+    }
+
+    const tripCageId = cageRes.rows[0].id;
+
+    // 3. Find and lock selected color entry.
+    const entryRes = await client.query(
+      `
+      SELECT
+        id,
+        bird_count,
+        weight
+      FROM trip_cage_entries
+      WHERE trip_cage_id = $1
+        AND color::text = $2
+      FOR UPDATE
+      `,
+      [tripCageId, color]
+    );
+
+    if (!entryRes.rows.length) {
+      throw new Error(`No ${color} birds found in this cage`);
+    }
+
+    const entry = entryRes.rows[0];
+
+    const availableBirds = Number(entry.bird_count);
+    const currentWeight = Number(entry.weight);
+
+    if (availableBirds <= 0 || currentWeight <= 0) {
+      throw new Error('No available inventory for this color');
+    }
+
+    if (birdCount > availableBirds) {
+      throw new Error(
+        `Only ${availableBirds} birds are available in ${color}`
+      );
+    }
+
+    // 4. Recover original weight from earlier removal records.
+    // This ensures repeated removals use the same original average.
+    const previousRemovalRes = await client.query(
+      `
+      SELECT COALESCE(SUM(removed_weight), 0) AS removed_weight
+      FROM trip_cage_weak_bird_removals
+      WHERE trip_cage_id = $1
+        AND color = $2
+      `,
+      [tripCageId, color]
+    );
+
+    const previouslyRemovedWeight = Number(
+      previousRemovalRes.rows[0].removed_weight
+    );
+
+    const originalWeight =
+      currentWeight + previouslyRemovedWeight;
+
+    // 5. Calculate average weight per bird.
+    const averageWeightPerBird =
+      originalWeight / availableBirds;
+
+    const removedWeight = Number(
+      (averageWeightPerBird * birdCount).toFixed(3)
+    );
+
+    if (removedWeight > currentWeight + 0.001) {
+      throw new Error('Invalid weight deduction');
+    }
+
+    // 6. Deduct weight only.
+    // Bird count remains unchanged because replacement birds
+    // are physically placed into the original cage.
+    const updatedWeight = Number(
+      Math.max(0, currentWeight - removedWeight).toFixed(3)
+    );
+
+    await client.query(
+      `
+      UPDATE trip_cage_entries
+      SET weight = $1,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = $2
+      `,
+      [updatedWeight, entry.id]
+    );
+
+    // 7. Record removed birds in Cage X ledger.
+    await client.query(
+      `
+      INSERT INTO trip_cage_weak_bird_removals (
+        trip_id,
+        trip_cage_id,
+        color,
+        bird_count,
+        removed_weight,
+        reason,
+        created_by
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `,
+      [
+        tripId,
+        tripCageId,
+        color,
+        birdCount,
+        removedWeight,
+        reason,
+        user.userId,
+      ]
+    );
+
+    // 8. Recalculate trip totals.
+    const totalsRes = await client.query(
+      `
+      SELECT
+        COALESCE(SUM(e.bird_count), 0) AS total_birds,
+        COALESCE(SUM(e.weight), 0) AS total_weight
+      FROM trip_cages c
+      JOIN trip_cage_entries e
+        ON e.trip_cage_id = c.id
+      WHERE c.trip_id = $1
+      `,
+      [tripId]
+    );
+
+    const totalBirds = Number(totalsRes.rows[0].total_birds);
+    const totalWeight = Number(totalsRes.rows[0].total_weight);
+
+    await client.query(
+      `
+      UPDATE trips
+      SET total_birds = $1,
+          total_weight = $2
+      WHERE id = $3
+      `,
+      [totalBirds, totalWeight, tripId]
+    );
+
+    // 9. Get Cage X total quantity.
+    const cageXRes = await client.query(
+      `
+      SELECT COALESCE(SUM(bird_count), 0) AS cage_x_count
+      FROM trip_cage_weak_bird_removals
+      WHERE trip_id = $1
+      `,
+      [tripId]
+    );
+
+    await client.query('COMMIT');
+
+    return {
+      message: 'Weak birds recorded successfully',
+      cageNumber: Number(cageNumber),
+      color,
+      removedBirds: birdCount,
+      removedWeight,
+      remainingBirds: availableBirds,
+      remainingWeight: updatedWeight,
+      totalBirds,
+      totalWeight,
+      cageXCount: Number(cageXRes.rows[0].cage_x_count),
+      replacementCount: birdCount,
+    };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
+
+
+exports.resetCage = async (user, tripId, cageNumber) => {
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const cageRes = await client.query(
+      `
+      SELECT tc.id, t.status
+      FROM trip_cages tc
+      JOIN trips t ON t.id = tc.trip_id
+      WHERE tc.trip_id = $1
+        AND tc.cage_number = $2
+        AND t.company_id = $3
+        AND (t.driver_id = $4 OR t.lifter_id = $4)
+      FOR UPDATE OF tc, t
+      `,
+      [tripId, cageNumber, user.companyId, user.userId]
+    );
+
+    if (!cageRes.rows.length) {
+      throw new Error('Cage not found or not authorized');
+    }
+
+    if (cageRes.rows[0].status !== 'IN_PROGRESS') {
+      throw new Error('Only cages in an active lifting trip can be reset');
+    }
+
+    const tripCageId = cageRes.rows[0].id;
+
+    await client.query(
+      `
+      DELETE FROM trip_cage_weak_bird_removals
+      WHERE trip_cage_id = $1
+      `,
+      [tripCageId]
+    );
+
+    await client.query(
+      `DELETE FROM trip_cage_entries WHERE trip_cage_id = $1`,
+      [tripCageId]
+    );
+
+    const totalsRes = await client.query(
+      `
+      SELECT
+        COALESCE(SUM(e.bird_count), 0) AS total_birds,
+        COALESCE(SUM(e.weight), 0) AS total_weight
+      FROM trip_cages c
+      JOIN trip_cage_entries e ON e.trip_cage_id = c.id
+      WHERE c.trip_id = $1
+      `,
+      [tripId]
+    );
+
+    await client.query(
+      `
+      UPDATE trips
+      SET total_birds = $1,
+          total_weight = $2
+      WHERE id = $3
+      `,
+      [
+        Number(totalsRes.rows[0].total_birds),
+        Number(totalsRes.rows[0].total_weight),
+        tripId,
+      ]
+    );
+
+    await client.query('COMMIT');
+
+    return { message: 'Cage reset successfully' };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
 
 exports.completeTrip = async (user, tripId) => {
-  const totalsRes = await pool.query(
-    `
-    SELECT
-      SUM(bird_count) AS total_birds,
-      SUM(weight) AS total_weight
-    FROM trip_cage_entries e
-    JOIN trip_cages c ON c.id = e.trip_cage_id
-    JOIN trips t ON t.id = c.trip_id
-    WHERE t.id=$1 AND (t.driver_id=$2 OR t.lifter_id=$2)
-    `,
-    [tripId, user.userId]
-  );
+  const client = await pool.connect();
 
-  const totals = totalsRes.rows[0];
+  try {
+    await client.query('BEGIN');
 
-  await pool.query(
-    `
-    UPDATE trips
-    SET
-      total_birds=$1,
-      total_weight=$2,
-      status='LIFTED'
-    WHERE id=$3
-    `,
-    [totals.total_birds || 0, totals.total_weight || 0, tripId]
-  );
+    const tripRes = await client.query(
+      `
+      SELECT *
+      FROM trips
+      WHERE id = $1
+        AND company_id = $2
+        AND (driver_id = $3 OR lifter_id = $3)
+      FOR UPDATE
+      `,
+      [tripId, user.companyId, user.userId]
+    );
 
-  return {
-    message: 'Trip lifted successfully',
-    totalBirds: totals.total_birds,
-    totalWeight: totals.total_weight,
-  };
+    if (!tripRes.rows.length) {
+      throw new Error('Trip not found or not authorized');
+    }
+
+    if (tripRes.rows[0].status !== 'IN_PROGRESS') {
+      throw new Error('Trip is not ready to be completed');
+    }
+
+    const totalsRes = await client.query(
+      `
+      SELECT
+        COALESCE(SUM(e.bird_count), 0) AS total_birds,
+        COALESCE(SUM(e.weight), 0) AS total_weight
+      FROM trip_cage_entries e
+      JOIN trip_cages c ON c.id = e.trip_cage_id
+      WHERE c.trip_id = $1
+      `,
+      [tripId]
+    );
+
+    const totalBirds = Number(totalsRes.rows[0].total_birds);
+    const totalWeight = Number(totalsRes.rows[0].total_weight);
+
+    const cageXRes = await client.query(
+      `
+      SELECT COALESCE(SUM(bird_count), 0) AS cage_x_count
+      FROM trip_cage_weak_bird_removals
+      WHERE trip_id = $1
+      `,
+      [tripId]
+    );
+
+    const cageXCount = Number(cageXRes.rows[0].cage_x_count);
+
+    await client.query(
+      `
+      UPDATE trips
+      SET total_birds = $1,
+          total_weight = $2,
+          status = 'LIFTED'
+      WHERE id = $3
+      `,
+      [totalBirds, totalWeight, tripId]
+    );
+
+    await client.query('COMMIT');
+
+    return {
+      message: 'Trip lifted successfully',
+      totalBirds,
+      totalWeight,
+      cageXCount,
+    };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 };
+
+
 
 exports.getTripCages = async (user, tripId) => {
   const tripRes = await pool.query(
-    `SELECT id FROM trips 
-     WHERE id = $1
-     AND (driver_id = $2 OR lifter_id = $2)`,
-    [tripId, user.userId]
+    `
+    SELECT id
+    FROM trips
+    WHERE id = $1
+      AND company_id = $2
+      AND (driver_id = $3 OR lifter_id = $3)
+    `,
+    [tripId, user.companyId, user.userId]
   );
 
   if (!tripRes.rows.length) {
@@ -275,9 +627,33 @@ exports.getTripCages = async (user, tripId) => {
       tc.cage_number,
       tce.color,
       tce.bird_count,
-      tce.weight
+      tce.weight,
+      COALESCE(replacements.replacement_count, 0) AS replacement_count,
+      COALESCE(cage_x.cage_x_count, 0) AS cage_x_count
+
     FROM trip_cages tc
-    JOIN trip_cage_entries tce ON tce.trip_cage_id = tc.id
+
+    JOIN trip_cage_entries tce
+      ON tce.trip_cage_id = tc.id
+
+    LEFT JOIN (
+      SELECT
+        trip_cage_id,
+        SUM(bird_count)::INTEGER AS replacement_count
+      FROM trip_cage_weak_bird_removals
+      GROUP BY trip_cage_id
+    ) replacements
+      ON replacements.trip_cage_id = tc.id
+
+    LEFT JOIN (
+      SELECT
+        trip_id,
+        SUM(bird_count)::INTEGER AS cage_x_count
+      FROM trip_cage_weak_bird_removals
+      GROUP BY trip_id
+    ) cage_x
+      ON cage_x.trip_id = tc.trip_id
+
     WHERE tc.trip_id = $1
     ORDER BY tc.cage_number
     `,
@@ -285,14 +661,27 @@ exports.getTripCages = async (user, tripId) => {
   );
 
   const cageData = {};
+  let cageXCount = 0;
 
   for (const row of res.rows) {
     const cageNo = row.cage_number;
     const color = row.color || 'DEFAULT';
 
-    if (!cageData[cageNo]) cageData[cageNo] = {};
+    cageXCount = Number(row.cage_x_count || 0);
 
-    cageData[cageNo][color] = [
+    if (!cageData[cageNo]) {
+      cageData[cageNo] = {
+        replacement_count: Number(row.replacement_count || 0),
+        colors: {},
+      };
+    }
+
+    cageData[cageNo].replacement_count = Math.max(
+      cageData[cageNo].replacement_count,
+      Number(row.replacement_count || 0)
+    );
+
+    cageData[cageNo].colors[color] = [
       {
         chickens: Number(row.bird_count || 0),
         weight: Number(row.weight || 0),
@@ -302,8 +691,13 @@ exports.getTripCages = async (user, tripId) => {
     ];
   }
 
-  return cageData;
+  return {
+    cageData,
+    cage_x_count: cageXCount,
+  };
 };
+
+
 
 
 exports.sellToCustomer = async (user, tripId, data) => {

@@ -63,6 +63,23 @@ exports.getTripCages = async (req, res) => {
 };
 
 
+exports.removeWeakBirds = async (req, res) => {
+  try {
+    const result = await driverService.removeWeakBirds(
+      req.user,
+      req.params.tripId,
+      req.params.cageNumber,
+      req.body
+    );
+
+    res.json(result);
+  } catch (e) {
+    res.status(400).json({ message: e.message });
+  }
+};
+
+
+
 // Sell to customer
 exports.sellToCustomer = async (req, res) => {
   try {

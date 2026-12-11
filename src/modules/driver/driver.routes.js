@@ -43,4 +43,12 @@ router.post(
   driverController.sellToCustomer
 );
 
+
+router.post(
+  '/trips/:tripId/cages/:cageNumber/remove-weak-birds',
+  authMiddleware,
+  driverController.removeWeakBirds
+);
+
+
 module.exports = router;    
